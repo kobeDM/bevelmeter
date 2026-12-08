@@ -7,6 +7,8 @@
 #include <ESPmDNS.h>
 #include <WiFiUdp.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
+#include <sys/time.h>
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <time.h>
@@ -70,6 +72,11 @@ const char* NTP_SERVER_2 = "pool.ntp.org";
 const long GMT_OFFSET_SEC = 9 * 3600;  // JST
 const time_t VALID_EPOCH_MIN = 1600000000;  // clock regarded as synced above this
 
+// WiFi watchdog: the core's auto reconnect sometimes stops after
+// reason=2 (AUTH_EXPIRE) / 209 (SA_QUERY_TIMEOUT), so reconnect from loop()
+const unsigned long WIFI_RETRY_MS = 30000;          // reconnect interval
+const unsigned long WIFI_REBOOT_MS = 10UL * 60000;  // reboot if down this long
+
 InfluxDBClient client;
 WebServer server(80);
 Preferences prefs;
@@ -81,6 +88,11 @@ unsigned long lastMeasureMs = 0;
 // failure counters (consecutive)
 unsigned long wifiDownCount = 0;
 unsigned long writeFailCount = 0;
+
+// WiFi watchdog state
+unsigned long wifiDownSinceMs = 0;  // 0: connected
+unsigned long wifiLastRetryMs = 0;
+unsigned long wifiRetryCount = 0;
 
 // pending queue state
 unsigned long pendingLines = 0;
@@ -94,6 +106,7 @@ enum WifiEvType : uint8_t { WEV_DISCONNECTED, WEV_GOT_IP, WEV_LOST_IP };
 struct WifiEv {
   WifiEvType type;
   uint8_t reason;
+  uint32_t ip;
   unsigned long ms;
 };
 const int WIFI_EV_N = 16;
@@ -222,7 +235,16 @@ void appendEscaped(String& out, const String& s) {
 }
 
 // convert one queue line to InfluxDB line protocol ("" if malformed)
-String toLineProtocol(const String& l) {
+// current time in ms since epoch (valid only when clockSynced())
+uint64_t nowEpochMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+// idx: position in the upload batch, added in ns so that entries with the same
+// tags and the same ms never overwrite each other in InfluxDB
+String toLineProtocol(const String& l, int idx) {
   String f[7];
   int start = 0;
   for (int i = 0; i < 6; i++) {
@@ -236,9 +258,18 @@ String toLineProtocol(const String& l) {
   unsigned long epoch = strtoul(f[0].c_str(), nullptr, 10);
   unsigned long boot = strtoul(f[1].c_str(), nullptr, 10);
   unsigned long evMs = strtoul(f[2].c_str(), nullptr, 10);
-  // time stamp recovered if the clock was synced after the event (same boot)
-  if (epoch == 0 && boot == bootCount && clockSynced()) {
-    epoch = time(nullptr) - (millis() - evMs) / 1000;
+  // time stamp [ms]
+  //  - recorded after NTP sync: epoch (s) + sub-second part of uptime
+  //  - same boot, before NTP sync: recovered from the current clock
+  //  - earlier boot without NTP: unknown, upload time is used
+  //    (the order is kept by idx; see the boot/uptime fields)
+  uint64_t tsMs;
+  if (epoch > 0) {
+    tsMs = (uint64_t)epoch * 1000 + evMs % 1000;
+  } else if (boot == bootCount) {
+    tsMs = nowEpochMs() - (millis() - evMs);
+  } else {
+    tsMs = nowEpochMs();
   }
 
   String r = LOG_MEASUREMENT ",device=" SENSOR_ID ",level=";
@@ -247,10 +278,9 @@ String toLineProtocol(const String& l) {
   appendEscaped(r, f[6]);
   r += "\",boot=" + f[1] + "i,uptime=" + String(evMs / 1000) +
        "i,rssi=" + f[4] + "i,heap=" + f[5] + "i";
-  if (epoch > 0) {
-    r += " " + String(epoch) + "000000000";  // ns
-  }
-  // without time stamp, the server time at upload is used
+  char ts[24];
+  snprintf(ts, sizeof(ts), " %llu", tsMs * 1000000ULL + (uint64_t)idx);  // ns
+  r += ts;
   return r;
 }
 
@@ -259,6 +289,7 @@ void flushPendingLogs() {
 #if DEBUG_MODE && LOG_TO_INFLUX
   if (!fsReady) return;
   if (pendingLines == 0 && pendingDropped == 0) return;
+  if (!clockSynced()) return;  // wait for NTP so that time stamps are valid
   if (pendingDropped > 0) {
     unsigned long d = pendingDropped;
     pendingDropped = 0;
@@ -276,7 +307,7 @@ void flushPendingLogs() {
   while (f.available() && n < LOG_UPLOAD_BATCH) {
     String l = f.readStringUntil('\n');
     n++;
-    String rec = toLineProtocol(l);
+    String rec = toLineProtocol(l, n);
     if (rec.length() == 0) continue;  // malformed entry is discarded
     if (body.length() > 0) body += '\n';
     body += rec;
@@ -389,13 +420,13 @@ void handleSerialCommand() {
 // ---------------------------------------------------------------------------
 // WiFi
 // ---------------------------------------------------------------------------
-void pushWifiEv(WifiEvType type, uint8_t reason) {
+void pushWifiEv(WifiEvType type, uint8_t reason, uint32_t ip = 0) {
   portENTER_CRITICAL(&wifiEvMux);
   int next = (wifiEvHead + 1) % WIFI_EV_N;
   if (next == wifiEvTail) {
     wifiEvDropped++;
   } else {
-    wifiEvBuf[wifiEvHead] = {type, reason, millis()};
+    wifiEvBuf[wifiEvHead] = {type, reason, ip, millis()};
     wifiEvHead = next;
   }
   portEXIT_CRITICAL(&wifiEvMux);
@@ -407,7 +438,9 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
       pushWifiEv(WEV_DISCONNECTED, info.wifi_sta_disconnected.reason);
       break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      pushWifiEv(WEV_GOT_IP, 0);
+      // IP taken from the event: WiFi.localIP() may already be 0.0.0.0
+      // when the queue is processed
+      pushWifiEv(WEV_GOT_IP, 0, info.got_ip.ip_info.ip.addr);
       break;
     case ARDUINO_EVENT_WIFI_STA_LOST_IP:
       pushWifiEv(WEV_LOST_IP, 0);
@@ -442,7 +475,7 @@ void processWifiEvents() {
         break;
       case WEV_GOT_IP:
         logEventAt(ev.ms, "INFO", "WiFi got IP %s",
-                   WiFi.localIP().toString().c_str());
+                   IPAddress(ev.ip).toString().c_str());
         break;
       case WEV_LOST_IP:
         logEventAt(ev.ms, "WARN", "WiFi lost IP");
@@ -465,6 +498,58 @@ void WiFiSetup() {
   Serial.println("WiFi connection is ready.");
   Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
+}
+
+// reconnect when the connection does not come back by itself (called from loop)
+void wifiWatchdog() {
+  unsigned long now = millis();
+  if (WiFi.isConnected()) {
+    if (wifiDownSinceMs != 0 && wifiRetryCount > 0) {
+      logEvent("INFO", "WiFi reconnected by watchdog (down %lus, %lu retries)",
+               (now - wifiDownSinceMs) / 1000, wifiRetryCount);
+    }
+    wifiDownSinceMs = 0;
+    wifiRetryCount = 0;
+    return;
+  }
+  if (wifiDownSinceMs == 0) {
+    wifiDownSinceMs = now;
+    wifiLastRetryMs = now;
+    return;
+  }
+  if (now - wifiDownSinceMs >= WIFI_REBOOT_MS) {
+    logEvent("ERROR", "WiFi down for %lus, rebooting",
+             (now - wifiDownSinceMs) / 1000);
+    delay(100);
+    ESP.restart();
+  }
+  if (now - wifiLastRetryMs >= WIFI_RETRY_MS) {
+    wifiLastRetryMs = now;
+    wifiRetryCount++;
+    if (wifiRetryCount == 1 || wifiRetryCount % 10 == 0) {
+      logEvent("WARN", "WiFi watchdog: reconnect #%lu (status=%d)",
+               wifiRetryCount, WiFi.status());
+    }
+    WiFi.disconnect();
+    WiFi.begin(ssid, password);
+  }
+}
+
+// InfluxDB 1.6 answers /ping?verbose=true with 204, which
+// client.validateConnection() treats as a failure, so ping directly
+void checkInfluxServer() {
+  HTTPClient http;
+  http.setTimeout(5000);
+  http.begin(String(INFLUXDB_IPWITHPORT) + "/ping");
+  int code = http.GET();
+  http.end();
+  if (code == 204 || code == 200) {
+    logEvent("INFO", "InfluxDB %s reachable (HTTP %d)", INFLUXDB_IPWITHPORT,
+             code);
+  } else {
+    logEvent("ERROR", "InfluxDB ping failed: %d %s", code,
+             code < 0 ? HTTPClient::errorToString(code).c_str() : "");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -530,13 +615,7 @@ void setup() {
 
   client.setConnectionParamsV1(INFLUXDB_IPWITHPORT, INFLUXDB_DATABASE,
                                INFLUXDB_USER, INFLUXDB_PASSWORD);
-  if (client.validateConnection()) {
-    logEvent("INFO", "InfluxDB connection to %s confirmed",
-             client.getServerUrl().c_str());
-  } else {
-    logEvent("ERROR", "InfluxDB validate failed: %s",
-             client.getLastErrorMessage().c_str());
-  }
+  checkInfluxServer();
 
 #if DEBUG_MODE
   setupWebServer();
@@ -545,6 +624,7 @@ void setup() {
 
 void loop() {
   processWifiEvents();
+  wifiWatchdog();
 #if DEBUG_MODE
   server.handleClient();
   handleSerialCommand();
